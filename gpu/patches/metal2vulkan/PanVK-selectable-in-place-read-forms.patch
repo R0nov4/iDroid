@@ -1,0 +1,47 @@
+From 0f8e351a73fe91cce0841ba9569a0efc548ca349 Mon Sep 17 00:00:00 2001
+From: R0nov4 <R0nov4@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 06:46:28 +0000
+Subject: [PATCH] PanVK: selectable in-place read forms (M2V_PANVK_FETCH) for
+ iDroid #3825
+
+---
+ crates/metal2vulkan-runtime/src/device.rs | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 57a4c4075..3a3bf1b7b 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1301,7 +1301,19 @@ impl Device {
+         let driver = vulkan12.driver_id;
+         let qualcomm = driver == vk::DriverId::QUALCOMM_PROPRIETARY;
+         let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;
+-        let adreno_two_subpasses = qualcomm;
++        // Experiment for https://github.com/tiann/iDroid/issues/3825: try other in-place read
++        // forms on PanVK. M2V_PANVK_FETCH = two-subpass | order-all | both; unset changes nothing.
++        let panvk_fetch = if driver == vk::DriverId::MESA_PANVK {
++            std::env::var("M2V_PANVK_FETCH").unwrap_or_default()
++        } else {
++            String::new()
++        };
++        if !panvk_fetch.is_empty() {
++            eprintln!("metal2vulkan: M2V_PANVK_FETCH={panvk_fetch}");
++        }
++        let panvk_order_all = matches!(panvk_fetch.as_str(), "order-all" | "both");
++        let adreno_two_subpasses =
++            qualcomm || matches!(panvk_fetch.as_str(), "two-subpass" | "both");
+         let rebinds_arrays = qualcomm;
+         let adreno_drain_compute_bda = qualcomm;
+         let driver_id = vulkan12.driver_id.as_raw();
+@@ -1390,7 +1402,7 @@ impl Device {
+             avoid_multisample_tile_read,
+             unified_layouts: capabilities.unified_layouts,
+             raster_order: capabilities.raster_order,
+-            raster_order_all: capabilities.raster_order && arm_proprietary,
++            raster_order_all: capabilities.raster_order && (arm_proprietary || panvk_order_all),
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+-- 
+2.43.0
+
