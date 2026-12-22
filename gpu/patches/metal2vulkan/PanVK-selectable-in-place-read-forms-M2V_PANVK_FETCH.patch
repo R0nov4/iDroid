@@ -1,4 +1,4 @@
-From 0f8e351a73fe91cce0841ba9569a0efc548ca349 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: R0nov4 <R0nov4@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 06:46:28 +0000
 Subject: [PATCH] PanVK: selectable in-place read forms (M2V_PANVK_FETCH) for
@@ -9,7 +9,7 @@ Subject: [PATCH] PanVK: selectable in-place read forms (M2V_PANVK_FETCH) for
  1 file changed, 14 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 57a4c4075..3a3bf1b7b 100644
+index 57a4c40751f38f0cd969dc70c1054fb279b97896..3a3bf1b7b3783fac30d927cff4be66a681bc3b23 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -1301,7 +1301,19 @@ impl Device {
@@ -42,6 +42,3 @@ index 57a4c4075..3a3bf1b7b 100644
              shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
              multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
              render_passes,
--- 
-2.43.0
-
