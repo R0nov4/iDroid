@@ -68,10 +68,29 @@ static void publish_service(void);
 
 enum { kRecheckSeconds = 10 };
 
+#ifndef IDROID_DNS_MAC
+// libc's resolver (libinfo's res_init) reads /etc/resolv.conf directly, which nothing
+// writes here: without it getaddrinfo finds no nameserver and answers EAI_NONAME for
+// every host while Network.framework, served by this daemon's DNS-SD side, resolves
+// (issue #210: apps whose HTTP stack is C or C++ — X's login, libcurl, game SDKs).
+// Point it at this daemon's own server, the same answers mDNSResponder forwards to.
+static void seed_resolv_conf(void) {
+  static const char contents[] = "nameserver 127.0.0.1\nnameserver ::1\n";
+  int fd = open("/etc/resolv.conf", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    fprintf(stderr, "idroid-dns: cannot write /etc/resolv.conf: %s\n", strerror(errno));
+    return;
+  }
+  (void)!write(fd, contents, sizeof contents - 1);
+  close(fd);
+}
+#endif
+
 static void start_udp(void* unused) {
   (void)unused;
   // en0's service names this daemon's server, so only once the server is there.
   if (serve_queries()) {
+    seed_resolv_conf();
     publish_service();
     return;
   }
