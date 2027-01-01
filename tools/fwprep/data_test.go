@@ -379,13 +379,13 @@ func TestStoreAndICloudDaemonsReenabled(t *testing.T) {
 		"com.apple.findmy.findmylocated",
 		"com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",
+		"com.apple.devicecheckd",
 	}
 	keptDisabled := []string{
 		"com.apple.adid",
 		"com.apple.fairplayd.H2",
 		"com.apple.fairplayd.A2",
 		"com.apple.watchdogd",
-		"com.apple.devicecheckd",
 	}
 
 	disabledSet := make(map[string]bool, len(launchdDisabledLabels))

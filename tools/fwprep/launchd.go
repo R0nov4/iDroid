@@ -20,7 +20,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v45\n"
+const launchdPruneVersion = "p1-2-v46\n"
 
 const callServicesLabel = "com.apple.telephonyutilities.callservicesd"
 
@@ -188,7 +188,6 @@ var launchdDisabledLabels = []string{
 	// PassKit / Books / Finance stay enabled on demand or eagerly).
 	"com.apple.backupd",
 	"com.apple.ndoagent",
-	"com.apple.devicecheckd",
 	"com.apple.adid",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
@@ -447,6 +446,11 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
 	"com.apple.dmd",
+	// DeviceCheck and App Attest: apps that attest their integrity ask com.apple.devicecheckd
+	// (DCAppAttestService: "isSupported", key generation, attest). Without the job, the
+	// lookup fails ("Couldn't communicate with a helper application") and X's login, which
+	// sends no attestation, is refused as not an official app. The job starts on demand.
+	"com.apple.devicecheckd",
 	// Keep the system and user configuration providers available to profile clients
 	// through their Mach services. They need no eager startup (#3820).
 	"com.apple.deviceconfigurationd",
