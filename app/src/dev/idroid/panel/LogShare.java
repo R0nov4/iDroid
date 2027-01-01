@@ -39,7 +39,7 @@ final class LogShare {
     private static final long LOGCAT_REAP_MS = 2000L;
     private static final int CRASH_REPORTS = 30;
     static final String LOST_GPU = "gpu-host.lost.log";
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", LOST_GPU,
+    private static final String[] LOGS = {"ikernel.log", "sapd.log", "gpu-host.log", LOST_GPU,
             "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
     private static final String[] CRASH_DIRS = {

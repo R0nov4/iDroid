@@ -338,6 +338,7 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
+        Sapd.start(c, home);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay && program.isEmpty() && (device == Device.VISION
                 || (!safe && !Gpu.cpuAllowed(c, home) && !BootStats.requestsGpu(withProgram(extra))))) {
@@ -1644,7 +1645,7 @@ final class Kernel {
                 String exe = exePath(Os.readlink("/proc/" + pid + "/exe"));
                 if (exe.endsWith("/libikernel.so")) {
                     android.os.Process.killProcess(pid);
-                } else if (exe.endsWith("/" + Gpu.HOST)) {
+                } else if (exe.endsWith("/" + Gpu.HOST) || exe.endsWith("/" + Sapd.HOST)) {
                     hosts.add(pid);
                 } else {
                     for (String program : Gpu.PROGRAMS)

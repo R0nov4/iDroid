@@ -139,6 +139,60 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 }
 
 
+namespace {
+
+// O_SYMLINK and kernel held descriptors (B_getattrlist, B_chflags, do_setattrlist) use O_PATH,
+// where Linux f*xattr/fchmod fail with EBADF. Only non-symlink O_PATH descriptors redirect
+// through /proc/self/fd/%d so symlink targets are never read or mutated.
+bool is_nonlink_opath(int fd) {
+  int fl = fcntl(fd, F_GETFL);
+  if (fl < 0 || !(fl & O_PATH)) return false;
+  struct ::stat st{};
+  return fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode);
+}
+
+ssize_t fd_getxattr(int fd, const char* name, void* value, size_t size) {
+  ssize_t r = fgetxattr(fd, name, value, size);
+  if (r < 0 && errno == EBADF && is_nonlink_opath(fd)) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    return getxattr(proc, name, value, size);
+  }
+  return r;
+}
+
+int fd_setxattr(int fd, const char* name, const void* value, size_t size, int flags) {
+  int r = fsetxattr(fd, name, value, size, flags);
+  if (r != 0 && errno == EBADF && is_nonlink_opath(fd)) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    return setxattr(proc, name, value, size, flags);
+  }
+  return r;
+}
+
+int fd_removexattr(int fd, const char* name) {
+  int r = fremovexattr(fd, name);
+  if (r != 0 && errno == EBADF && is_nonlink_opath(fd)) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    return removexattr(proc, name);
+  }
+  return r;
+}
+
+int fd_chmod(int fd, mode_t mode) {
+  int r = fchmod(fd, mode);
+  if (r != 0 && errno == EBADF && is_nonlink_opath(fd)) {
+    char proc[32];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    return chmod(proc, mode);
+  }
+  return r;
+}
+
+}  // namespace
+
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   struct ::stat st;
@@ -151,14 +205,14 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
     return 0;
   }
   uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
-  r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
+  r = fd >= 0 ? fd_chmod(fd, host_perms) : chmod(host_path, host_perms);
   if (r != 0) return err(errno);
   uint16_t v = static_cast<uint16_t>(perms);
   if (host_perms != perms) {
-    if (fd >= 0) fsetxattr(fd, kModeAttr, &v, 2, 0);
+    if (fd >= 0) fd_setxattr(fd, kModeAttr, &v, 2, 0);
     else setxattr(host_path, kModeAttr, &v, 2, 0);
   } else {
-    if (fd >= 0) fremovexattr(fd, kModeAttr);
+    if (fd >= 0) fd_removexattr(fd, kModeAttr);
     else removexattr(host_path, kModeAttr);
   }
   return 0;
@@ -167,6 +221,11 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
 constexpr const char* kOwnerAttr = "user.idroid.owner";
 constexpr const char* kFlagsAttr = "user.idroid.flags";
 constexpr const char* kDocumentAttr = "user.idroid.docid";
+
+static uint32_t docid_from_ino(uint64_t ino) {
+  uint32_t id = static_cast<uint32_t>(ino ^ (ino >> 32));
+  return id ? id : 1u;
+}
 
 // Files on the immutable System volume or /dev default to root:wheel and normally carry no
 // user.idroid.* xattrs. Set-ID firmware files are the exception: extraction records their
@@ -291,6 +350,11 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+  auto rm_xattr = [&](const char* attr) {
+    if (fd >= 0) fd_removexattr(fd, attr);
+    else if (follow) removexattr(host_path, attr);
+    else lremovexattr(host_path, attr);
+  };
   uint32_t document = 0;
   if (tracks_documents() && (flags & UF_TRACKED_)) {
     uint32_t before;
@@ -300,12 +364,34 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
     } else if (flags == before) return 0;
   }
   if (flags == 0 && !g_macos_ssv) {
-    int removed = fd >= 0 ? fremovexattr(fd, kFlagsAttr)
+    int removed = fd >= 0 ? fd_removexattr(fd, kFlagsAttr)
                           : follow ? removexattr(host_path, kFlagsAttr) : lremovexattr(host_path, kFlagsAttr);
     if (removed && g_ios_documents && errno != ENODATA && errno != ENOTSUP) return err(errno);
+    rm_xattr(kDocumentAttr);
     return 0;
   }
-  return write_flags(host_path, fd, follow, {flags, document});
+  // Upstream's writer: the document id it allocated (new_document_id) goes into the same xattr
+  // as the flags, so every reader of the flags sees the pair. ENOTSUP is tolerated only where
+  // no id is being recorded (the host's file system having no user.* xattrs).
+  int e = write_flags(host_path, fd, follow, {flags, document});
+  if (e != 0) return e;
+  if (flags & UF_TRACKED_) {
+    // Keep the port's own copy for get_guest_docid(): upstream's id when tracking allocated
+    // one, else a stable one from the inode.
+    uint32_t cur_docid = 0;
+    ssize_t dn = fd >= 0 ? fd_getxattr(fd, kDocumentAttr, &cur_docid, 4)
+                         : (follow ? getxattr(host_path, kDocumentAttr, &cur_docid, 4)
+                                   : lgetxattr(host_path, kDocumentAttr, &cur_docid, 4));
+    uint32_t new_docid = document ? document : docid_from_ino(st.st_ino);
+    if (dn != 4 || cur_docid == 0 || (document && cur_docid != document)) {
+      if (fd >= 0) fd_setxattr(fd, kDocumentAttr, &new_docid, 4, 0);
+      else if (follow) setxattr(host_path, kDocumentAttr, &new_docid, 4, 0);
+      else lsetxattr(host_path, kDocumentAttr, &new_docid, 4, 0);
+    }
+  } else {
+    rm_xattr(kDocumentAttr);
+  }
+  return 0;
 }
 
 namespace {
@@ -347,7 +433,7 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
   // user.* xattrs only on regular files and directories (set_guest_flags).
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
   int64_t v[2] = {sec, nsec};
-  r = fd >= 0 ? fsetxattr(fd, kCrtimeAttr, v, sizeof v, 0)
+  r = fd >= 0 ? fd_setxattr(fd, kCrtimeAttr, v, sizeof v, 0)
               : (follow ? setxattr(host_path, kCrtimeAttr, v, sizeof v, 0)
                         : lsetxattr(host_path, kCrtimeAttr, v, sizeof v, 0));
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
@@ -364,16 +450,7 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, 
   int64_t v[2];
   ssize_t n;
   if (fd >= 0) {
-    n = fgetxattr(fd, kCrtimeAttr, v, sizeof v);
-    // An O_PATH descriptor has no xattrs of its own (EBADF): its /proc/self/fd/N name leads
-    // to the same open file. The descriptor's own type decides, not follow: O_SYMLINK opens a
-    // directory as O_PATH too, and only a link (which carries no user.* xattr) is skipped.
-    struct ::stat st;
-    if (n < 0 && errno == EBADF && fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
-      char proc[32];
-      path::format_proc_self_fd(proc, sizeof proc, fd);
-      n = getxattr(proc, kCrtimeAttr, v, sizeof v);
-    }
+    n = fd_getxattr(fd, kCrtimeAttr, v, sizeof v);
   } else {
     n = follow ? getxattr(host_path, kCrtimeAttr, v, sizeof v) : lgetxattr(host_path, kCrtimeAttr, v, sizeof v);
   }
@@ -660,6 +737,18 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow, uint32_t* d
   return flags;
 }
 
+uint32_t get_guest_docid(const char* host_path, int fd, uint64_t ino, bool follow) {
+  uint32_t docid = 0;
+  uint32_t flags = get_guest_flags(host_path, fd, follow, &docid);
+  if ((flags & UF_TRACKED_) == 0u) return 0u;
+  if (docid != 0u) return docid;
+  ssize_t n = fd >= 0 ? fd_getxattr(fd, kDocumentAttr, &docid, 4)
+                      : (follow ? getxattr(host_path, kDocumentAttr, &docid, 4)
+                                : lgetxattr(host_path, kDocumentAttr, &docid, 4));
+  if (n == 4 && docid != 0) return docid;
+  return docid_from_ino(ino);
+}
+
 // Without a recorded owner: the user's home is the user's, the rest root:wheel. On iOS that is
 // mobile:mobile (501:501). On a Mac a user's primary group is staff (20): fwprep provisions
 // darwin as 501:20 (its passwd line and dslocal record), and XNU reports /Users/darwin so.
@@ -774,11 +863,11 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   int r;
   if (uid == def.uid && gid == def.gid && (uid == 0 || !g_macos_ssv)) {
     if (is_new) return 0;
-    r = fd >= 0 ? fremovexattr(fd, kOwnerAttr)
+    r = fd >= 0 ? fd_removexattr(fd, kOwnerAttr)
                 : (follow ? removexattr(host_path, kOwnerAttr) : lremovexattr(host_path, kOwnerAttr));
     if (r != 0 && errno == ENODATA) return 0;  // none was recorded: it is the default already
   } else {
-    r = fd >= 0 ? fsetxattr(fd, kOwnerAttr, v, 8, 0)
+    r = fd >= 0 ? fd_setxattr(fd, kOwnerAttr, v, 8, 0)
                 : (follow ? setxattr(host_path, kOwnerAttr, v, 8, 0) : lsetxattr(host_path, kOwnerAttr, v, 8, 0));
   }
   // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories

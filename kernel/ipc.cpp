@@ -34,6 +34,8 @@ namespace idroid::kcdata {
 void port_gone(uint64_t slot) __attribute__((weak));
 }
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::ipc {
 namespace {
 
@@ -99,15 +101,23 @@ struct Msg {
 
   // A short MIG reply, a port notification or a timer expiry fits in the same arena
   // block as the message. Avoid taking a second size-class lock under the IPC lock.
-  uint8_t small_body[24];
+  union {
+    uint8_t* ext_body;
+    uint8_t small_body[24];
+  };
 
   void init_body(uint32_t len) {
     body_len = len;
-    body = len <= sizeof small_body ? small_body : static_cast<uint8_t*>(shm::alloc_raw(len));
+    if (len > sizeof small_body) ext_body = static_cast<uint8_t*>(shm::alloc_raw(len));
+  }
+
+  uint8_t* body_ptr() { return body_len == 0 ? nullptr : (body_len <= sizeof small_body ? small_body : ext_body); }
+  const uint8_t* body_ptr() const {
+    return body_len == 0 ? nullptr : (body_len <= sizeof small_body ? small_body : ext_body);
   }
 
   void free_body() {
-    if (body && body != small_body) shm::free(body);
+    if (body_len > sizeof small_body && ext_body) shm::free(ext_body);
   }
 };
 static_assert(sizeof(Msg) <= 112);  // shm's 128-byte class includes a 16-byte header
@@ -1064,8 +1074,9 @@ void notify(NotifyRef r, uint32_t msgid, uint32_t value) {
   m->dest_right = R_SEND_ONCE;
   m->init_body(12);
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
-  memcpy(m->body, kNdr, 8);
-  memcpy(m->body + 8, &value, 4);
+  uint8_t* b = m->body_ptr();
+  memcpy(b, kNdr, 8);
+  memcpy(b + 8, &value, 4);
   enqueue(r.port, m);
 }
 
@@ -1205,7 +1216,7 @@ void notify_send_once(uint32_t id) {
   m->from_kernel = true;
   m->dest_right = R_SEND_ONCE;
   m->body_len = 0;
-  m->body = nullptr;
+  m->ext_body = nullptr;
   enqueue(id, m);
 }
 
@@ -1280,14 +1291,15 @@ static bool private_method_reply(const Msg* m) {
 
 static __attribute__((noinline)) void log_message_strings(const Msg* m) {
   // Keep the diagnostic-only formatting buffer off the ordinary enqueue stack.
-  if (!m->body || !m->body_len) return;
+  const uint8_t* b = m->body_ptr();
+  if (!b || !m->body_len) return;
   char out[4200];
   constexpr int kCap = static_cast<int>(sizeof out) - 1;
   int n = 0;
   uint32_t run = 0;
   const int kStop = getenv("IDROID_LONG_STRINGS") ? 4100 : 180;
   for (uint32_t i = 0; i < m->body_len && n < kStop; ++i) {
-    uint8_t ch = m->body[i];
+    uint8_t ch = b[i];
     bool pr = ch >= 0x20 && ch < 0x7f;
     if (pr) ++run;
     if (!pr || i + 1 == m->body_len) {
@@ -1295,16 +1307,16 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
       if (run >= 5) {
         uint32_t len = run < 60 ? run : 60;
         int wrote = snprintf(out + n, sizeof out - n, "%s%.*s", n ? "|" : "", static_cast<int>(len),
-                             reinterpret_cast<const char*>(m->body + end - run));
+                             reinterpret_cast<const char*>(b + end - run));
         if (wrote < 0) break;
         n = wrote >= kCap - n ? kCap : n + wrote;
         // An XPC dictionary key followed by an integer value (int64 0x3000, uint64
         // 0x4000): show the value, error codes travel this way.
         uint32_t v = (end + 4) & ~3u, type = 0;
-        if (v + 12 <= m->body_len) memcpy(&type, m->body + v, 4);
+        if (v + 12 <= m->body_len) memcpy(&type, b + v, 4);
         if ((type == 0x3000 || type == 0x4000) && n < kStop) {
           int64_t val;
-          memcpy(&val, m->body + v + 4, 8);
+          memcpy(&val, b + v + 4, 8);
           wrote = snprintf(out + n, sizeof out - n, "=%lld", static_cast<long long>(val));
           if (wrote < 0) break;
           n = wrote >= kCap - n ? kCap : n + wrote;
@@ -1436,7 +1448,7 @@ void kill_port(uint32_t id, bool wake_self) {
       m->descs[0].port = id;
       m->descs[0].port_gen = p.gen;
       m->body_len = 0;
-      m->body = nullptr;
+      m->ext_body = nullptr;
       enqueue(n.port, m);
       wake_receivers(id);  // a receiver blocked on it here finds the right gone
       return;
@@ -1982,7 +1994,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   }
   if (p != end) {
     m->init_body(static_cast<uint32_t>(end - p));
-    memcpy(m->body, p, m->body_len);
+    memcpy(m->body_ptr(), p, m->body_len);
   }
   *out = m;
   return MACH_MSG_SUCCESS;
@@ -2276,7 +2288,7 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
       p += desc_size(d.type);
     }
   }
-  if (m->body_len && idroid_guest_write(p, m->body, m->body_len) != 0) return fail();
+  if (m->body_len && idroid_guest_write(p, m->body_ptr(), m->body_len) != 0) return fail();
   uint8_t tr[68];
   uint32_t tsize = trailer_size(options);
   fill_trailer(tr, m, tsize, meta.seqno, meta.context);
@@ -2291,13 +2303,13 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
     for (uint32_t i = 0; i < nshow; ++i) snprintf(hex + 3 * i, 4, "%02x ", out[i]);
     logf("  rcv id %u size %u: %s", m->id, meta.size, hex);
     // XPC errors: the keys with their values (type word + value) in hex.
-    if (m->body && m->body_len > 16) {
+    if (const uint8_t* b = m->body_ptr(); b && m->body_len > 16) {
       const char* key = "ErrorPOSIXErrno";
       for (uint32_t i = 0; i + 15 + 24 < m->body_len; ++i) {
-        if (memcmp(m->body + i, "Error", 5) != 0) continue;
+        if (memcmp(b + i, "Error", 5) != 0) continue;
         char h[200];
         int k = 0;
-        const uint8_t* q = m->body + i;
+        const uint8_t* q = b + i;
         uint32_t j = 0;
         while (j < 40 && q[j] >= 0x20 && q[j] < 0x7f) h[k++] = static_cast<char>(q[j++]);
         h[k++] = ' ';
@@ -5003,7 +5015,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
     m->descs[0].right = R_SEND;
   }
   m->init_body(size);
-  memcpy(m->body, body, size);
+  if (size) memcpy(m->body_ptr(), body, size);
   if (notifier.interest_active) {
     notifier.interest_queued = true;
     enqueue(dest, m);

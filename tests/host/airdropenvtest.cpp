@@ -94,12 +94,13 @@ int main() {
   snprintf(g_dylib_host, sizeof g_dylib_host, "%s/idroid-airdrop.dylib", dir);
 
   const char* env[20];
+  std::string dyld_env;  // the one DYLD_INSERT_LIBRARIES guest_env makes
   idroid::proc::g_nguest_env = 0;
   idroid::proc::g_panel_env = nullptr;
 
   // Missing dylib: not injected even on phone for AirDrop.
   g_is_phone = true;
-  int n = idroid::proc::guest_env(kAirDrop, env);
+  int n = idroid::proc::guest_env(kAirDrop, env, 20, dyld_env);
   check("missing dylib is not injected", count_prefix(env, n, "DYLD_INSERT_LIBRARIES=") == 0);
 
   // Create readable dylib.
@@ -108,13 +109,13 @@ int main() {
   close(fd);
 
   // Phone + AirDrop + readable dylib: injected.
-  n = idroid::proc::guest_env(kAirDrop, env);
+  n = idroid::proc::guest_env(kAirDrop, env, 20, dyld_env);
   check("phone AirDrop with readable dylib injects adapter",
         count_prefix(env, n, "DYLD_INSERT_LIBRARIES=") == 1 && has_env(env, n, kWant));
 
   // Non-phone (watch/mac) + AirDrop + readable dylib: not injected.
   g_is_phone = false;
-  n = idroid::proc::guest_env(kAirDrop, env);
+  n = idroid::proc::guest_env(kAirDrop, env, 20, dyld_env);
   check("non-phone AirDrop is not injected", count_prefix(env, n, "DYLD_INSERT_LIBRARIES=") == 0);
 
   // Phone + other executables: not injected.
@@ -125,7 +126,7 @@ int main() {
       "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
   };
   for (const char* other : others) {
-    n = idroid::proc::guest_env(other, env);
+    n = idroid::proc::guest_env(other, env, 20, dyld_env);
     check(other, count_prefix(env, n, "DYLD_INSERT_LIBRARIES=") == 0);
   }
 
@@ -133,7 +134,7 @@ int main() {
   idroid::proc::g_guest_env[0] = kCustom;
   idroid::proc::g_guest_env_all[0] = true;
   idroid::proc::g_nguest_env = 1;
-  n = idroid::proc::guest_env(kAirDrop, env);
+  n = idroid::proc::guest_env(kAirDrop, env, 20, dyld_env);
   check("existing DYLD_INSERT_LIBRARIES is kept",
         count_prefix(env, n, "DYLD_INSERT_LIBRARIES=") == 1 && has_env(env, n, kCustom) &&
             !has_env(env, n, kWant));

@@ -239,6 +239,7 @@ struct Proc {
   int32_t responsible;            // see responsible_of (inherited; 0: itself)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
+  bool injected;                  // DYLD_INSERT_LIBRARIES active (csops clears RESTRICT/REQUIRE_LV)
   bool sandbox_bypass;            // running executable has container-bypass entitlement (set at exec)
   bool tweak_injected;            // managed opt-in injector applied by ikernel
   uint8_t tweak_daemon;           // 1 + its entry in Table::tweak_daemons, where it was applied as to a
@@ -714,7 +715,7 @@ static int sigkill_from(int32_t gpid, pid_t hpid, int32_t sender) {
 // posix_spawn's persona attributes (_posix_spawn_persona_info: id, flags, uid, gid): the
 // process enters the persona, with the ids the flags name (POSIX_SPAWN_PERSONA_UID/GID).
 void adopt_persona(Proc& p, const uint32_t* info) {
-  p.persona = info[0];
+  if (info[0] && info[0] != kNoPersona) __atomic_store_n(&p.persona, info[0], __ATOMIC_RELAXED);
   if (info[1] & 0x10000) p.cred.ruid = p.cred.euid = p.cred.svuid = info[2];
   if (info[1] & 0x20000) p.cred.rgid = p.cred.egid = p.cred.svgid = info[3];
 }
@@ -770,11 +771,19 @@ void exec_affinity(const char* path) {
   if (active && !sched_setaffinity(0, sizeof original, &original)) active = nullptr;
 }
 
-// The strings added to a program's environment, into `out` (room for 20): the --system-env
+static std::vector<InjectRule>& inject_rules_storage() {
+  static auto* rules = new std::vector<InjectRule>();
+  return *rules;
+}
+static bool g_inject_loaded = false;
+
+// The strings added to a program's environment, into `out` (room for `cap`): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
-// a changed environment), and the panel's, which every program gets. Returns how many.
-int guest_env(const char* gpath, const char** out) {
+// a changed environment), the panel's, which every program gets, and any matching dylibs
+// from /usr/libexec/idroid-inject.conf (or built-in widget/motion adapters). Returns how many.
+int guest_env(const char* gpath, const char** out, int cap, std::string& dyld_env) {
   int n = 0;
+  std::string dyld_libs;
   const bool traced = only_matches(gpath);
   for (int i = 0; i < g_nguest_env; ++i) {
     if (!g_guest_env_all[i] && !traced) continue;
@@ -785,63 +794,63 @@ int guest_env(const char* gpath, const char** out) {
     bool replaced = false;
     for (int j = i + 1; j < g_nguest_env && !replaced; ++j)
       replaced = (g_guest_env_all[j] || traced) && strncmp(g_guest_env[i], g_guest_env[j], len) == 0;
-    if (!replaced) out[n++] = g_guest_env[i];
+    if (!replaced) {
+      if (strncmp(g_guest_env[i], "DYLD_INSERT_LIBRARIES=", 22) == 0)
+        dyld_libs = merge_dyld_insert(dyld_libs, g_guest_env[i] + 22);
+      else if (n < cap)
+        out[n++] = g_guest_env[i];
+    }
   }
-  if (g_panel_env) out[n++] = g_panel_env;
-  if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
+  if (g_panel_env && n < cap) out[n++] = g_panel_env;
+  if (bluetooth::socket_path && bluetooth::daemon(gpath) && n < cap)
     out[n++] = bluetooth::kTransport;
-    return n;
-  }
   // Keep IDROID_CAMERA_HOLE in SpringBoard's environment so the status bar library sees it.
-  if (identity::phone() &&
+  if (identity::phone() && n < cap &&
       !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
     static const char* hole = getenv("IDROID_CAMERA_HOLE");
     static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + (hole ? hole : "");
     if (hole) out[n++] = variable.c_str();
   }
+  const std::string conf_libs = match_guest_inject_dylibs(gpath);
+  if (!conf_libs.empty()) dyld_libs = merge_dyld_insert(dyld_libs, conf_libs);
+  // Every built-in adapter below joins one DYLD_INSERT_LIBRARIES, together (in order) with what
+  // --guest-env and the inject conf name for this program, and none of them is added where
+  // anything is being injected already (a developer's override included).
   // Only SpringBoard draws the shared status bar and the Home Screen. The library keeps the
-  // stock choice where there is one, and is told where the panel has its camera hole. Respect
-  // developer overrides.
-  if (identity::phone() &&
+  // stock choice where there is one, and is told where the panel has its camera hole.
+  if (dyld_libs.empty() && identity::phone() &&
       !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0) {
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
-    }
+    if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      dyld_libs = "/usr/libexec/idroid-status-bar.dylib";
   }
   // The shared ISP handles zoom. Only Camera's conversion and Magnifier's
   // live buffer dimensions need app-specific adjustments.
   const auto executable = std::string_view(gpath);
   const bool stock_camera = executable.ends_with("/Camera.app/Camera");
-  if (identity::phone() && (stock_camera || executable.ends_with("/Magnifier.app/Magnifier"))) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+  if (dyld_libs.empty() && identity::phone() &&
+      (stock_camera || executable.ends_with("/Magnifier.app/Magnifier"))) {
     char identifier[64], host[path::kMax];
     if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
         std::string_view(identifier) == (stock_camera ? "com.apple.camera" : "com.apple.Magnifier") &&
         path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+      dyld_libs = "/usr/libexec/idroid-camera-zoom.dylib";
   }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
-  if (identity::phone() &&
+  if (dyld_libs.empty() && identity::phone() &&
       std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget")) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
     if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
+      dyld_libs = "/usr/libexec/idroid-map-snapshot.dylib";
   }
   // AirDrop's window in the share sheet: its adapter hands what is shared to Android's Quick
   // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m).
-  if (identity::phone() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+  if (dyld_libs.empty() && identity::phone() &&
+      std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
     char host[path::kMax];
     if (path::resolve("/usr/libexec/idroid-airdrop.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-airdrop.dylib";
+      dyld_libs = "/usr/libexec/idroid-airdrop.dylib";
   }
   // The JDK's ZGC on macOS takes 47-bit addresses as given and puts its heap at 4 TiB and up
   // (from 4 to 8 TiB at the least). Guest addresses end below that (vm::guest_hi; Android's
@@ -850,15 +859,17 @@ int guest_env(const char* gpath, const char** out) {
   // after an app's own options, turns ZGC off: the JVM picks G1 instead. A JVM older than
   // ZGC (JDK 8) refuses an option it does not know unless told to ignore those. Appended, so
   // a _JAVA_OPTIONS of the program's own comes first and is the one used.
-  if (vm::guest_hi() < (uint64_t{1} << 43))
+  if (vm::guest_hi() < (uint64_t{1} << 43) && n < cap)
     out[n++] = "_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC";
   // Leave explicit developer overrides alone, including those used for tracing.
-  if (identity::phone() && panel::motion_client(gpath)) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+  if (dyld_libs.empty() && identity::phone() && panel::motion_client(gpath)) {
     char host[path::kMax];
     if (path::resolve("/usr/libexec/idroid-sensors.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib";
+      dyld_libs = "/usr/libexec/idroid-sensors.dylib";
+  }
+  if (!dyld_libs.empty() && n < cap) {
+    dyld_env = "DYLD_INSERT_LIBRARIES=" + dyld_libs;
+    out[n++] = dyld_env.c_str();
   }
   return n;
 }
@@ -1012,6 +1023,7 @@ const char* const kSlotNames[8] = {"personas", "audit", "loopback", "ptys", "nec
 }
 
 void* shared_slot(const char* name, size_t size) {
+  if (!g) return nullptr;
   for (int i = 0; i < 8; ++i)
     if (kSlotNames[i] && strcmp(kSlotNames[i], name) == 0) {
       // Made by the first process (before any fork), so every process has the same pointer.
@@ -1300,6 +1312,17 @@ static void write_oom_score_adj(pid_t host, int score) {
   if (n > 0 && static_cast<size_t>(n) < sizeof value)
     (void)!write(fd, value, static_cast<size_t>(n));
   close(fd);
+}
+
+// The daemons of the port's Store, iCloud Drive and App Store chain that run without the
+// sandbox flag: LaunchServices and the File Provider refuse a sandboxed one of theirs.
+static bool is_ls_exempt_daemon(const char* p) {
+  if (!p) return false;
+  const char* b = strrchr(p, '/');
+  const char* name = b ? b + 1 : p;
+  return strcmp(name, "fileproviderd") == 0 || strcmp(name, "bird") == 0 ||
+         strcmp(name, "pkd") == 0 || strcmp(name, "lsd") == 0 ||
+         strcmp(name, "installcoordinationd") == 0;
 }
 
 void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_cap, int argc,
@@ -1865,6 +1888,17 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
     }
   }
   {
+    bool has_inject = false;
+    for (int i = 0; i < nenv; ++i) {
+      if (strncmp(envp[i], "DYLD_INSERT_LIBRARIES=", 22) == 0 && envp[i][22] != '\0') {
+        has_inject = true;
+        break;
+      }
+    }
+    shm::Hold h(g->lock);
+    self().injected = has_inject;
+  }
+  {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(resolved, '/');
     prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
@@ -1953,14 +1987,19 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   // names a profile, or when it is an app (those run in containers; see may_fork). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and
   // such a process does not count as sandboxed (LaunchServices lets it map its database).
-  static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
-                                             "com.apple.private.sandbox.profile", "seatbelt-profiles"};
-  bool profile = strstr(resolved, kAppsDir) != nullptr;
-  char value[128];
-  for (const char* key : kProfileKeys)
-    if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
-  if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
-  if (profile) set_sandboxed();
+  if (is_ls_exempt_daemon(resolved)) {
+    shm::Hold h(g->lock);
+    self().sandboxed = false;
+  } else {
+    static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
+                                               "com.apple.private.sandbox.profile", "seatbelt-profiles"};
+    bool profile = strstr(resolved, kAppsDir) != nullptr;
+    char value[128];
+    for (const char* key : kProfileKeys)
+      if (trap::entitlement(resolved, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
+    if (trap::entitlement(resolved, "com.apple.private.security.container-required", value, sizeof value)) profile = true;
+    if (profile) set_sandboxed();
+  }
   sandbox::on_exec(resolved);
   probes_enable(only_matches(resolved));
   ThreadHost* th = current_thread();
@@ -2424,6 +2463,7 @@ bool is_protected_daemon(const char* path) {
       "/usr/libexec/idroid-anisette",
       "/usr/libexec/idroid-nacd",
       "/usr/libexec/cameracaptured",
+      "/usr/libexec/redwood_anisetted",
   };
   const std::string_view p(path);
   for (std::string_view prot : kProtectedPaths)
@@ -2452,7 +2492,10 @@ bool is_protected_daemon(const char* path) {
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-daemon",
       "idroid-installd",      "idroid-dns",          "idroid-location",  "idroid-cellular",
-      "idroid-anisette",      "idroid-nacd",         "cameracaptured",
+      "idroid-anisette",      "idroid-nacd",         "cameracaptured",   "redwood_anisetted",
+      "apsd",                 "akd",                 "cloudd",           "SecureBackupDaemon",
+      "com.apple.sbd",        "fileproviderd",       "bird",             "appstored",
+      "installd",
       // tvOS core shell, home screen, and system UI daemons.
       "PineBoard",            "HeadBoard",           "BreadBoard",       "TVSystemUIService",
       // macOS core session, input, display, directory, and sandbox daemons.
@@ -4096,11 +4139,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   StringList argv;
   if (int e = copy_in_strings(a[3], &argv.data)) return trap::Sys::fail(e);
+  StringList raw_envp;
+  if (int e = copy_in_strings(a[4], &raw_envp.data)) return trap::Sys::fail(e);
   const char* spawn_path = canonical;
-  const char* added[20];
-  const int nadded = guest_env(spawn_path, added);
-  StringList envp;
-  if (int e = copy_in_strings(a[4], &envp.data, added, nadded)) return trap::Sys::fail(e);
+  const char* added[32];
+  std::string dyld_env;
+  const int nadded = guest_env(spawn_path, added, 32, dyld_env);
+  bool will_inject = false;
+  StringList envp(build_merged_env(raw_envp.data, added, nadded, &will_inject));
   const bool setexec = (flags & 0x40) != 0;        // POSIX_SPAWN_SETEXEC (XNU bsd/sys/spawn.h)
   const bool want_setsid = (flags & 0x400) != 0;   // POSIX_SPAWN_SETSID (XNU bsd/sys/spawn.h)
   const bool want_setpgroup = (flags & 0x02) != 0; // POSIX_SPAWN_SETPGROUP (XNU bsd/sys/spawn.h)
@@ -4185,7 +4231,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pid = self().pid;
     slot = self().task;
     pslot = g_self;
-    if (spawn_sandbox) self().sandboxed = true;
+    if (is_ls_exempt_daemon(gpath)) self().sandboxed = false;
+    else if (spawn_sandbox) self().sandboxed = true;
+    self().injected = will_inject;
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
       shm::Hold ch(self().container_lock);
@@ -4237,7 +4285,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     snprintf(p.root, sizeof p.root, "%s", self().root[0] ? self().root : path::process_root());
-    p.sandboxed = self().sandboxed || spawn_sandbox;
+    p.sandboxed = !is_ls_exempt_daemon(gpath) && (self().sandboxed || spawn_sandbox);
+    p.injected = will_inject;
     if (spawn_container[0]) {
       snprintf(p.container, sizeof p.container, "%s", spawn_container);
       p.container_from_env = container_from_env;
@@ -4277,9 +4326,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (spa.type == 0) ipc::special_port_set(slot, spa.which, spa.port);          // PSPA_SPECIAL
     else if (spa.type == 2) {                                                      // PSPA_AU_SESSION
       uint64_t asid = 0;
-      shm::Hold h(g->lock);
-      if (ipc::kobject_of(spa.port, &asid) == mig::Kobj::kAuditSession && asid)
+      if (ipc::kobject_of(spa.port, &asid) == mig::Kobj::kAuditSession && asid) {
+        shm::Hold h(g->lock);
         g->procs[pslot].asid = static_cast<int32_t>(asid);
+      }
     } else if (spa.type == 4) ipc::registered_set(slot, spa.which, spa.port);     // PSPA_REGISTERED_PORTS
     else ILOG(kMissing, "posix_spawn port action type %d", spa.type);
   }
@@ -4604,6 +4654,7 @@ trap::Sys fork() {
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     snprintf(p.root, sizeof p.root, "%s", self().root[0] ? self().root : path::process_root());
     p.sandboxed = self().sandboxed;
+    p.injected = self().injected;
     p.sandbox_bypass = self().sandbox_bypass;
     {
       shm::Hold ch(self().container_lock);
@@ -4696,11 +4747,18 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   StringList argv;
   if (int e = copy_in_strings(a[1], &argv.data)) return trap::Sys::fail(e);
-  const char* added[20];
-  const int nadded = guest_env(canonical, added);
-  StringList envp;
-  if (int e = copy_in_strings(a[2], &envp.data, added, nadded)) return trap::Sys::fail(e);
+  StringList raw_envp;
+  if (int e = copy_in_strings(a[2], &raw_envp.data)) return trap::Sys::fail(e);
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
+  const char* added[32];
+  std::string dyld_env;
+  const int nadded = guest_env(canonical, added, 32, dyld_env);
+  bool will_inject = false;
+  StringList envp(build_merged_env(raw_envp.data, added, nadded, &will_inject));
+  {
+    shm::Hold h(g->lock);
+    self().injected = will_inject;
+  }
   prepare_exec_replace();
   exec_image_impl(canonical, invoked, argv, envp, true);
 }
@@ -4708,13 +4766,18 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
 void exec_replace(const char* gpath_in, const char* const* argv) {
   char hpath[path::kMax], canonical[path::kMax];
   if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
-  const char* env[22];
-  int n = 0;
-  env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
-  n += guest_env(canonical, env + n);
-  env[n] = nullptr;
+  const char* added[32];
+  std::string dyld_env;
+  const int nadded = guest_env(canonical, added, 32, dyld_env);
+  const char* base_env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", nullptr};
+  bool will_inject = false;
+  char** envp = build_merged_env(base_env, added, nadded, &will_inject);
+  {
+    shm::Hold h(g->lock);
+    self().injected = will_inject;
+  }
   prepare_exec_replace();
-  exec_image_impl(canonical, gpath_in, argv, env, true);
+  exec_image_impl(canonical, gpath_in, argv, envp, true);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
@@ -4816,10 +4879,52 @@ int assume_identity(uint32_t uid, uint32_t gid) {
   return 0;
 }
 
+void load_inject_conf() {
+  g_inject_loaded = true;
+  auto& rules = inject_rules_storage();
+  rules.clear();
+  char hp[path::kMax];
+  if (path::resolve("/usr/libexec/idroid-inject.conf", true, hp) != 0) return;
+  FILE* f = fopen(hp, "rb");
+  if (!f) return;
+  std::string content;
+  char buf[4096];
+  while (size_t got = fread(buf, 1, sizeof buf, f)) {
+    content.append(buf, got);
+    if (content.size() >= 256 * 1024) break;
+  }
+  fclose(f);
+  rules = parse_inject_conf(content);
+}
+
+std::string match_guest_inject_dylibs(const char* gpath) {
+  if (!gpath || !gpath[0]) return {};
+  if (!g_inject_loaded) load_inject_conf();
+  const auto& rules = inject_rules_storage();
+  if (rules.empty()) return {};
+  return match_inject_dylibs(rules, gpath, [](const char* dylib) {
+    char hp[path::kMax];
+    return path::resolve(dylib, true, hp) == 0 && access(hp, R_OK) == 0;
+  });
+}
+
+bool injected(int32_t pid) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  return p && p->injected;
+}
+
 // The Sandbox policy. Profiles are not evaluated here, so nothing is ever denied; what is
 // kept is whether a process has had one applied, which programs ask about themselves
 // (sandbox_check with no operation) and some insist on.
-void set_sandboxed() { self().sandboxed = true; }
+void set_sandboxed() {
+  const char* p = g_exe_path[0] ? g_exe_path : self().path;
+  if (is_ls_exempt_daemon(p)) {
+    self().sandboxed = false;
+    return;
+  }
+  self().sandboxed = true;
+}
 
 bool sandboxed(int32_t pid) {
   shm::Hold h(g->lock);
@@ -4984,6 +5089,9 @@ uint32_t persona_of_pid(int32_t pid) {
   Proc* p = by_pid(pid);
   return p ? persona_of(*p) : kNoPersona;
 }
+// What the process was spawned into, before persona_of()'s watch and TV default: what
+// persona_adopt_any() (bsd_misc.cpp) judges a root process in no persona by.
+uint32_t raw_persona() { return g ? __atomic_load_n(&self().persona, __ATOMIC_RELAXED) : kNoPersona; }
 
 uint32_t self_persona() { return persona_of(self()); }
 

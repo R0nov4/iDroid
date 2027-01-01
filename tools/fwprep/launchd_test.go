@@ -324,9 +324,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		"com.apple.intelligentroutingd", "com.apple.generativeexperiencesd",
 		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
 		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd",
-		"com.apple.cloudd", "com.apple.apsd", "com.apple.appleaccountd",
+		"com.apple.cloudd", "com.apple.appleaccountd",
 		"com.apple.appleidsetupd", "com.apple.akd", "com.apple.cdpd",
-		"com.apple.followupd", "com.apple.adid", "com.apple.ctkd",
+		"com.apple.followupd", "com.apple.ctkd",
 		"com.apple.identityservicesd", "com.apple.imagent", "com.apple.syncdefaultsd",
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
 		"com.apple.icloud.searchpartyd",
@@ -375,6 +375,13 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			"Label": label, "MachServices": map[string]any{serviceName(label): true},
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 		overrides[label] = true
+	}
+	// The port's App Store and iCloud chain keeps apsd eager (launchdStoreKeepLabels) and has
+	// adid disabled (launchdDisabledLabels), where upstream had both on demand.
+	for _, label := range []string{"com.apple.apsd", "com.apple.adid"} {
+		original[jobKey(label)] = map[string]any{
+			"Label": label, "MachServices": map[string]any{label + ".example": true},
+			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 	}
 	const policyKey = "/System/Library/LaunchDaemons/com.apple.gamepolicyd.plist"
 	policy := map[string]any{"Label": "com.apple.gamepolicyd", "MachServices": map[string]any{"com.example.policy": true}}
@@ -490,6 +497,12 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			t.Errorf("%s job = %#v, want its RunAtLoad and Mach services, no KeepAlive or LaunchEvents", label, got)
 		}
 	}
+	if got := jobs[jobKey("com.apple.apsd")]; !reflect.DeepEqual(got, original[jobKey("com.apple.apsd")]) {
+		t.Errorf("apsd job = %#v, want the firmware's eager one kept", got)
+	}
+	if jobs[jobKey("com.apple.adid")] != nil {
+		t.Error("adid still holds its Mach services")
+	}
 	if jobs[installerJobKey] == nil {
 		t.Error("installer job missing")
 	}
@@ -529,6 +542,12 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if _, ok := disabled["com.apple.gamepolicyd"]; ok {
 		t.Error("gamepolicyd still in disabled.plist")
+	}
+	if _, ok := disabled["com.apple.apsd"]; ok {
+		t.Error("apsd still in disabled.plist")
+	}
+	if disabled["com.apple.adid"] != true {
+		t.Error("adid not in disabled.plist")
 	}
 	if disabled[fairplay] != true {
 		t.Error("fairplayd.A2 not in disabled.plist")
@@ -4682,10 +4701,10 @@ func TestRefreshMacLaunchdKeepsBiometrickitd(t *testing.T) {
 	}
 
 	job := map[string]any{
-		"Label":       "com.apple.biometrickitd",
-		"Program":     program,
-		"RunAtLoad":   true,
-		"KeepAlive":   map[string]any{"Crashed": true},
+		"Label":        "com.apple.biometrickitd",
+		"Program":      program,
+		"RunAtLoad":    true,
+		"KeepAlive":    map[string]any{"Crashed": true},
 		"MachServices": map[string]any{"com.apple.biometrickitd": true},
 	}
 	raw, err := plist.Marshal(job, plist.XMLFormat)
@@ -4886,10 +4905,10 @@ func TestPruneSpaceAttributiondClearsDeviceTreeLimit(t *testing.T) {
 	doc := map[string]any{
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist": map[string]any{
-				"Label":                   "com.apple.spaceattributiond",
-				"MachServices":            map[string]any{"com.apple.spaceattributiond": true},
-				"_LimitLoadToDeviceTree":  []any{"filesystems:e-apfs"},
-				"LaunchEvents":            map[string]any{"com.apple.bg.system.task": map[string]any{}},
+				"Label":                  "com.apple.spaceattributiond",
+				"MachServices":           map[string]any{"com.apple.spaceattributiond": true},
+				"_LimitLoadToDeviceTree": []any{"filesystems:e-apfs"},
+				"LaunchEvents":           map[string]any{"com.apple.bg.system.task": map[string]any{}},
 			},
 			"/System/Library/LaunchDaemons/com.apple.otherd.plist": map[string]any{
 				"Label":                  "com.apple.otherd",
@@ -5628,7 +5647,6 @@ func TestMacUpgradeRepairsApplicationsModeAndFirmlinkAliases(t *testing.T) {
 		}
 	}
 }
-
 
 // TestMacLaunchdPruneDisablesMdwrite verifies both fresh pruning and mac-16 upgrade
 // refresh remove com.apple.metadata.mdwrite (which otherwise relaunches every 10s

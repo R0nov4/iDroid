@@ -61,7 +61,7 @@ bool zero_guest(uint64_t dst, size_t n) {
 std::atomic<uint64_t> g_next_coalition{100};
 
 // Personas (usermanagerd registers them; others look them up). Kept in the shared arena so
-// every process sees the same set; no process is ever in a persona (PIDINFO/GET: ESRCH).
+// every process sees the same set (defaulting to PERSONA_DEFAULT on iOS, kSystemPersona on watch).
 struct PersonaTable {
   shm::Lock lock;
   uint32_t next_id;
@@ -406,6 +406,18 @@ Sys persona_call(Ctx& c, const uint64_t* a) {
 
 
 
+bool persona_meta_locked(const PersonaTable* t, uint32_t id, int32_t* type_out, uint32_t* uid_out) {
+  for (int i = 0; i < t->n; ++i) {
+    uint32_t tid = 0;
+    memcpy(&tid, t->info[i] + 4, 4);
+    if (tid != id) continue;
+    if (type_out) memcpy(type_out, t->info[i] + 8, 4);
+    if (uid_out) memcpy(uid_out, t->info[i] + 344, 4);
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 uint32_t received_persona(uint32_t sent) {
@@ -415,6 +427,17 @@ uint32_t received_persona(uint32_t sent) {
   if (!t) return sent;
   shm::Hold h(t->lock);
   return persona_for_receiver(t->info, t->n, own, sent);
+}
+
+bool persona_adopt_any() {
+  if (proc::raw_persona() == proc::kNoPersona && proc::cred().euid == 0) return true;
+  const uint32_t own_id = proc::self_persona();
+  PersonaTable* t = personas();
+  if (!t) return false;
+  shm::Hold h(t->lock);
+  int32_t own_type = 0;
+  if (!persona_meta_locked(t, own_id, &own_type, nullptr)) return false;
+  return own_type == 4 /*PERSONA_SYSTEM*/ || own_type == 6 /*PERSONA_SYSTEM_PROXY*/;
 }
 
 int32_t audit_auid_of(int32_t asid) {
@@ -730,6 +753,8 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         else g_iopol[scope][type].store(policy, std::memory_order_relaxed);
       } else if (a[0] == 1) {
         int32_t v = scope == 1 ? t_iopol[type] : g_iopol[scope][type].load(std::memory_order_relaxed);
+        // XNU iOS default for IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES (3) at process scope is OFF (1).
+        if (type == 3 && scope != 1 && v == 0) v = 1;
         if (!copy_out(a[1] + 8, &v, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
       } else {
         *out = Sys::fail(d::EINVAL_);

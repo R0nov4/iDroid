@@ -5735,6 +5735,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (args.out_ptr && !copy_out(args.out_ptr, &out, sizeof out)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
+      if (strcmp(policy, "AMFI") == 0 && call == 96) {
+        // amfi_interface_query_bootarg_state: set non-enforcing flags (0x86) so ExtensionKit
+        // accepts /System/Library/xpc/extensions.plist without requiring AMFI IOKit verification.
+        uint64_t state = 0x86;
+        if (!copy_out(a[2], &state, sizeof state)) return Sys::fail(d::EFAULT_);
+        return Sys::ok();
+      }
       if (strcmp(policy, "AMFI") == 0 && call == 102) {
         // amfi_launch_constraint_matches_process(audit token, lwcr, size, result): every
         // process satisfies every constraint. The result (0x404 bytes) starts with the code,
@@ -5792,7 +5799,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         const int32_t target_pid = static_cast<int32_t>(args[1]);
         uint64_t result = 0;
         if (!args[2]) {
-          result = proc::sandboxed(target_pid) ? 1 : 0;
+          bool ls_peer = target_pid != proc::self_pid() &&
+                         (!strcmp(g_exe_path, "/usr/libexec/lsd") || !strcmp(g_exe_path, "/usr/libexec/pkd"));
+          result = (!ls_peer && proc::sandboxed(target_pid)) ? 1 : 0;
         } else {
           char op[64];
           if (int e = copy_in_str(args[2], op, sizeof op)) return Sys::fail(e);
@@ -5930,7 +5939,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (int e = sandbox::release_extension(handle)) return Sys::fail(e);
         return Sys::ok();
       }
-      if (strcmp(policy, "Sandbox") == 0) return Sys::ok();
+      if (strcmp(policy, "Sandbox") == 0) {
+        uint64_t args[4]{};
+        if (a[2] && copy_in(args, a[2], sizeof args)) {
+          ILOG(kMissing, "__mac_syscall Sandbox %u (%s) args=[%#llx, %#llx, %#llx, %#llx]",
+               call, g_exe_path, (unsigned long long)args[0], (unsigned long long)args[1],
+               (unsigned long long)args[2], (unsigned long long)args[3]);
+        } else {
+          ILOG(kMissing, "__mac_syscall Sandbox %u (%s) a2=%#llx", call, g_exe_path,
+               (unsigned long long)a[2]);
+        }
+        return Sys::ok();
+      }
       if (strcmp(policy, "Quarantine") == 0) {
         if (d::g_macos_ssv && call >= 80 && call <= 83) return quarantine_file(call, a[2]);
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
@@ -6390,14 +6410,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *walked_link_out = e == d::ELOOP_;
           return -1;
         }
+        // The flags as the resolved file needs them (O_PATH for a link or a special file).
+        const int flags = d::open_flags_to_linux(dflags, host);
         auto path_stale = [&]() {
           struct stat st;
-          int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);
+          int rc = (flags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);
           if (rc != 0) return errno == ENOENT || errno == ENOTDIR;
           return static_cast<uint64_t>(st.st_ino) != ino || !identity_matches(fsid, host);
         };
         const bool want_write =
-            (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
+            (flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
         if (sandbox::host_path_denied(host, want_write)) {
           *err_out = d::EPERM_;
           *stale_out = path_stale();
@@ -6417,7 +6439,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         // O_SYMLINK needs the resolved path: only a link (or a special
         // file) needs O_PATH. A regular file or directory must be readable.
-        const int flags = d::open_flags_to_linux(dflags, host);
         int fd = checked_write_open(host, flags & ~(O_CREAT | O_TRUNC), 0, created);
         if (fd < 0) {
           const int e = errno;
@@ -6509,7 +6530,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!copy_out(a[0], known, len)) return Sys::fail(d::EFAULT_);
       return Sys::ok(len);
     }
+    case B_net_qos_guideline: {
+      if (!a[0] || a[1] != 16) return Sys::fail(d::EINVAL_);
+      if (!vm::range_in_guest(a[0], 16)) return Sys::fail(d::EFAULT_);
+      return Sys::ok(0);
+    }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
+    case B_quotactl: return Sys::fail(d::ENOTSUP_);
     case B_proc_info: return proc_info(c, a);
     case B_proc_info_extended_id: return proc_info_extended_id(c, a);
     default: {

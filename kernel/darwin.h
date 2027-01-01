@@ -20,6 +20,7 @@ enum : int {
   ECONNREFUSED_ = 61, ELOOP_ = 62, ENAMETOOLONG_ = 63, ENOTEMPTY_ = 66, ENOLCK_ = 77,
   ENOSYS_ = 78, EOVERFLOW_ = 84, ECANCELED_ = 89, EIDRM_ = 90, ENOMSG_ = 91, ENOATTR_ = 93, EBADMSG_ = 94, EOPNOTSUPP_ = 102,
   EOWNERDEAD_ = 105,
+  ENOTCAPABLE_ = 107,
 };
 
 // Linux errno -> Darwin errno.
@@ -164,6 +165,10 @@ int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t ne
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
                      uint32_t* document, bool finish = false, bool* readable = nullptr);
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint32_t* document = nullptr);
+// A tracked file's document ID as the port's getattrlist fallback reads it: the one recorded
+// beside the flags first, then the port's own copy in user.idroid.docid, else one made from the
+// inode (nonzero, so a caller never sees a tracked file without an ID). 0 when not tracked.
+uint32_t get_guest_docid(const char* host_path, int fd, uint64_t ino, bool follow = true);
 // The creation time (setattrlist ATTR_CMN_CRTIME), persisted in user.idroid.crtime: Linux
 // keeps no settable birth time. Safari's SandboxBroker stamps a download bundle's creation
 // date and refuses to move the finished file out without it reading back (inferred from its

@@ -120,6 +120,8 @@ HOST_TESTS="
   signtest
   sigpendingtest
   personatest
+  injecttest
+  storetest
   semtest
   mutexslottest
   chroottest
@@ -337,7 +339,7 @@ if [ -x "$CXX" ]; then
   link_test bsdifmibtest   tests/host/bsdifmibtest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
-  link_test pkgspawntest  tests/host/pkgspawntest.cpp
+  link_test pkgspawntest   tests/host/pkgspawntest.cpp
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code -Wl,--wrap=open,--wrap=getpid tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test audiolinktest  tests/host/audiolinktest.cpp "$OBJ/hostlink.o"
@@ -365,6 +367,8 @@ if [ -x "$CXX" ]; then
   link_test signtest       tests/host/signtest.cpp
   link_test sigpendingtest tests/host/sigpendingtest.cpp
   link_test personatest    tests/host/personatest.cpp
+  link_test injecttest     tests/host/injecttest.cpp
+  link_test storetest      tests/host/storetest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test adhocsigntest  tests/host/adhocsigntest.cpp
   link_test installchoicetest tests/host/installchoicetest.cpp
@@ -621,6 +625,14 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/personatest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/personatest.cpp -o build/host/personatest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/injecttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/injecttest.cpp -o build/host/injecttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/storetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/storetest.cpp -o build/host/storetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/codesigntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

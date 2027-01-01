@@ -307,6 +307,8 @@ int32_t audit_auid_of(int32_t asid);
 // The persona a voucher received in a message has for this process (bsd_misc.cpp), given
 // the one it was sent with.
 uint32_t received_persona(uint32_t sent);
+// Whether the calling process may adopt arbitrary personas (BANK_PERSONA_ADOPT_ANY).
+bool persona_adopt_any();
 
 // Snapshot membership and metadata across session adoption/reclamation. Call outside
 // the IPC lock; message construction already pins its lookup with that lock.
