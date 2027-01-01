@@ -1058,8 +1058,9 @@ func ensureOwnJobs(root string) error {
 // ownJobs puts iDroid's jobs into a cache's LaunchDaemons. When the unified
 // /usr/libexec/idroid-daemon is staged (iOS, iPadOS, and tvOS), it replaces the
 // four legacy daemons (installd, dns, location, cellular) and takes over
-// com.apple.dnssd.service from mDNSResponder. The port's redwood_anisetted job goes in
-// where its binary is. Says whether anything changed.
+// com.apple.dnssd.service from mDNSResponder; without it, the legacy daemons go in
+// themselves. The port's redwood_anisetted job goes in where its binary is, whatever
+// the daemon split is. Says whether anything changed.
 func ownJobs(root string, lds map[string]any) bool {
 	changed := false
 	mdns, _ := lds[mdnsJobKey].(map[string]any)
@@ -1083,47 +1084,46 @@ func ownJobs(root string, lds map[string]any) bool {
 				changed = true
 			}
 		}
-		return changed
-	}
-	if lds[daemonJobKey] != nil {
-		delete(lds, daemonJobKey)
-		if services != nil {
-			services[service] = true
-		}
-		changed = true
-	}
-
-	_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
-	if instErr == nil || !isTV(root) {
-		want := installerJob()
-		if !reflect.DeepEqual(lds[installerJobKey], want) {
+	} else {
+		if lds[daemonJobKey] != nil {
+			delete(lds, daemonJobKey)
+			if services != nil {
+				services[service] = true
+			}
 			changed = true
 		}
-		lds[installerJobKey] = want
-	} else if os.IsNotExist(instErr) && lds[installerJobKey] != nil {
-		delete(lds, installerJobKey)
-		changed = true
-	}
-	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
-	if err == nil && services != nil {
-		// Started with the system, not by its first DNS-SD request: libc's lookups reach
-		// mDNSResponder through its own socket, and resolve only once idroid-dns has published
-		// en0's service with its server (guest/dns/idroid-dns.c).
-		job := map[string]any{
-			"Label":            "dev.idroid.dns",
-			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
-			"UserName":         "mobile",
-			"MachServices":     map[string]any{service: true},
-			"RunAtLoad":        true,
-			"KeepAlive":        true,
+		_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
+		if instErr == nil || !isTV(root) {
+			want := installerJob()
+			if !reflect.DeepEqual(lds[installerJobKey], want) {
+				changed = true
+			}
+			lds[installerJobKey] = want
+		} else if os.IsNotExist(instErr) && lds[installerJobKey] != nil {
+			delete(lds, installerJobKey)
+			changed = true
 		}
-		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
-		delete(services, service)
-		lds[dnsJobKey] = job
-	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
-		delete(lds, dnsJobKey)
-		services[service] = true
-		changed = true
+		_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+		if dnsErr == nil && services != nil {
+			// Started with the system, not by its first DNS-SD request: libc's lookups reach
+			// mDNSResponder through its own socket, and resolve only once idroid-dns has published
+			// en0's service with its server (guest/dns/idroid-dns.c).
+			job := map[string]any{
+				"Label":            "dev.idroid.dns",
+				"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+				"UserName":         "mobile",
+				"MachServices":     map[string]any{service: true},
+				"RunAtLoad":        true,
+				"KeepAlive":        true,
+			}
+			changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
+			delete(services, service)
+			lds[dnsJobKey] = job
+		} else if os.IsNotExist(dnsErr) && lds[dnsJobKey] != nil && services != nil {
+			delete(lds, dnsJobKey)
+			services[service] = true
+			changed = true
+		}
 	}
 	_, anisetteErr := os.Stat(filepath.Join(root, "usr/libexec/redwood_anisetted"))
 	if anisetteErr == nil {
@@ -1137,22 +1137,22 @@ func ownJobs(root string, lds map[string]any) bool {
 	// The location daemon (guest/location), where the app has put it there: it runs from the
 	// start and is started again unless it ended by itself (an iOS without the interface it
 	// uses).
-	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
-	if err == nil {
+	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	if locErr == nil {
 		job := locationJob()
 		changed = changed || !reflect.DeepEqual(lds[locationJobKey], job)
 		lds[locationJobKey] = job
-	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
+	} else if os.IsNotExist(locErr) && lds[locationJobKey] != nil {
 		delete(lds, locationJobKey)
 		changed = true
 	}
 	// The daemon that shows the phone's SIM cards (guest/cellular), while its setting is on.
-	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
-	if err == nil {
+	_, cellErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
+	if cellErr == nil {
 		job := cellularJob()
 		changed = changed || !reflect.DeepEqual(lds[cellularJobKey], job)
 		lds[cellularJobKey] = job
-	} else if os.IsNotExist(err) && lds[cellularJobKey] != nil {
+	} else if os.IsNotExist(cellErr) && lds[cellularJobKey] != nil {
 		delete(lds, cellularJobKey)
 		changed = true
 	}
