@@ -2504,6 +2504,11 @@ bool is_protected_daemon(const char* path) {
       "com.apple.MobileInstallationHelperService",
       "com.apple.StreamingUnzipService",
       "installcoordinationd",
+      // DeviceCheck/App Attest. Apps attest through com.apple.devicecheckd for server-side
+      // integrity checks (X's login: "Please use official X apps" once the token is nil);
+      // shed ten seconds in, its Mach service never registers and every lookup fails with
+      // "Couldn't communicate with a helper application".
+      "dmd",
       // tvOS core shell, home screen, and system UI daemons.
       "PineBoard",            "HeadBoard",           "BreadBoard",       "TVSystemUIService",
       // macOS core session, input, display, directory, and sandbox daemons.
