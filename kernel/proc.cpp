@@ -845,9 +845,11 @@ int guest_env(const char* gpath, const char** out, int cap, std::string& dyld_en
       dyld_libs = "/usr/libexec/idroid-map-snapshot.dylib";
   }
   // AirDrop's window in the share sheet: its adapter hands what is shared to Android's Quick
-  // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m).
-  if (dyld_libs.empty() && identity::phone() &&
-      std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
+  // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m). It is made
+  // for iOS 27's window, and the app takes nothing from an older iOS.
+  if (identity::phone() && !identity::older() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
     if (path::resolve("/usr/libexec/idroid-airdrop.dylib", true, host) == 0 && access(host, R_OK) == 0)
       dyld_libs = "/usr/libexec/idroid-airdrop.dylib";
