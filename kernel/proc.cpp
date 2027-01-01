@@ -2498,6 +2498,12 @@ bool is_protected_daemon(const char* path) {
       "apsd",                 "akd",                 "cloudd",           "SecureBackupDaemon",
       "com.apple.sbd",        "fileproviderd",       "bird",             "appstored",
       "installd",
+      // The App Store install pipeline. Its helpers idle while a download runs, and the
+      // swap-pressure reaper sheds a clean one ten seconds in: the install then dies with
+      // MIInstallerErrorDomain:131 ("Connection was invalidated") and the app never lands.
+      "com.apple.MobileInstallationHelperService",
+      "com.apple.StreamingUnzipService",
+      "installcoordinationd",
       // tvOS core shell, home screen, and system UI daemons.
       "PineBoard",            "HeadBoard",           "BreadBoard",       "TVSystemUIService",
       // macOS core session, input, display, directory, and sandbox daemons.
