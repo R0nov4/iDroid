@@ -90,7 +90,9 @@ static void start_udp(void* unused) {
   (void)unused;
   // en0's service names this daemon's server, so only once the server is there.
   if (serve_queries()) {
+#ifndef IDROID_DNS_MAC
     seed_resolv_conf();
+#endif
     publish_service();
     return;
   }
